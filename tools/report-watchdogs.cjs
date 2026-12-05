@@ -12,6 +12,10 @@
 //   * the Insider Edge check asks for a report saved since this week's Monday, and runs daily;
 //   * an alarm is raised once per missing day/week: a day already named in a closed issue is not
 //     raised again (an open issue collects a comment each run instead).
+// ALARM DRILL (copied from opening-page-check.yml): run a workflow by hand with "drill" ticked.
+// The check then removes the due day(s) from the doorbell's answer INSIDE ITSELF ONLY (the real
+// reports are untouched) and raises the alarm under its own "...-alarm-drill" label, with a
+// title starting "ALARM DRILL (test only)", so a drill never mixes with a real alarm.
 // Proof: node tools/report-watchdogs.test.mjs (pretend clocks, no network).
 
 const RPC = 'https://kenlhcatkjthhzuaznpg.supabase.co/rest/v1/rpc/';
@@ -58,8 +62,17 @@ async function ring(fetchFn, core, fn) {
   }
 }
 
-// Opens an issue, or comments on the open one; never raises the same marker twice.
-async function raise({ github, context, core }, { label, title, markers, note, body }) {
+const DRILL_NOTE = 'ALARM DRILL: a deliberate test of this alert, run on demand. The due report was removed from the doorbell\'s answer inside this check only; the real reports are fine. Close this issue.';
+
+// Opens an issue, or comments on the open one; never raises the same marker twice (drills always
+// open one, under their own label, so a drill never hides or answers a real alarm).
+async function raise({ github, context, core }, { label, title, markers, note, body, drill = false }) {
+  if (drill) {
+    label = `${label.replace(/-missing$/, '')}-alarm-drill`;
+    title = `ALARM DRILL (test only): ${title}`;
+    note = `${DRILL_NOTE}\n\n${note}`;
+    body = `${DRILL_NOTE}\n\n${body}`;
+  }
   const { owner, repo } = context.repo;
   try {
     await github.rest.issues.createLabel({ owner, repo, name: label, color: 'B60205' });
@@ -72,7 +85,7 @@ async function raise({ github, context, core }, { label, title, markers, note, b
     return 'comment';
   }
   const seen = (m) => issues.some((i) => `${i.title}\n${i.body || ''}`.includes(m));
-  if (markers.every(seen)) {
+  if (!drill && markers.every(seen)) {
     core.notice(`Already raised in a closed issue: ${markers.join(' ')}. No new issue.`);
     return 'skip';
   }
@@ -81,7 +94,7 @@ async function raise({ github, context, core }, { label, title, markers, note, b
   return 'create';
 }
 
-async function checkInbox({ github, context, core, fetch: fetchFn = globalThis.fetch, now = new Date() }) {
+async function checkInbox({ github, context, core, fetch: fetchFn = globalThis.fetch, now = new Date(), drill = false }) {
   const r = await ring(fetchFn, core, 'email_report_heartbeat');
   if (!r.ok) { core.setFailed(`Inbox doorbell failed: ${r.text}`); return 'error'; }
   const beat = r.beat || {};
@@ -94,7 +107,9 @@ async function checkInbox({ github, context, core, fetch: fetchFn = globalThis.f
     return 'error';
   }
   const due = inboxDueDates(now);
-  const missing = due.filter((d) => !beat.success_dates.includes(d));
+  const successDates = drill ? beat.success_dates.filter((d) => d !== due[0]) : beat.success_dates;
+  if (drill) core.notice(`ALARM DRILL: ${due[0]} removed from the doorbell's answer inside this check only.`);
+  const missing = due.filter((d) => !successDates.includes(d));
   core.info(`Checked ${now.toISOString()}. Due days: ${due.join(', ')}. Missing: ${missing.join(', ') || 'none'}.`);
   if (missing.length === 0) { core.info('Every due report is present.'); return 'ok'; }
   const markers = missing.map((d) => `[missing ${d}]`);
@@ -105,13 +120,18 @@ async function checkInbox({ github, context, core, fetch: fetchFn = globalThis.f
     markers,
     note,
     body: `${note}\n\nThe check looks at the last ${due.length} days that are already due (11:30 UTC each day), because GitHub often starts it hours late. Check the Daily Inbox Agent's run history (its scheduled task on claude.ai). This issue collects a comment each time the check still finds a day missing; close it once reports are arriving normally again. A day already named in a closed issue is not raised again.`,
+    drill,
   });
 }
 
-async function checkInsider({ github, context, core, fetch: fetchFn = globalThis.fetch, now = new Date() }) {
+async function checkInsider({ github, context, core, fetch: fetchFn = globalThis.fetch, now = new Date(), drill = false }) {
   const monday = insiderDueMonday(now);
   const r = await ring(fetchFn, core, 'insider_edge_heartbeat');
-  const last = r.ok && r.beat && r.beat.last_report_at ? new Date(r.beat.last_report_at) : null;
+  let last = r.ok && r.beat && r.beat.last_report_at ? new Date(r.beat.last_report_at) : null;
+  if (drill) {
+    last = null;
+    core.notice(`ALARM DRILL: this week's report removed from the doorbell's answer inside this check only.`);
+  }
   core.info(`Checked ${now.toISOString()}. Due: a report saved since Monday ${monday}. Newest report: ${last ? last.toISOString() : 'none / no answer'}.`);
   if (last && last >= new Date(`${monday}T00:00:00Z`)) { core.info('This week\'s report is present.'); return 'ok'; }
   const marker = `[missing week of ${monday}]`;
@@ -122,6 +142,7 @@ async function checkInsider({ github, context, core, fetch: fetchFn = globalThis
     markers: [marker],
     note,
     body: `${note}\n\nA doorbell that gives no answer counts as missing too. Check the Insider Edge scheduled task's run history on claude.ai. This check runs daily (GitHub often starts it hours late); this issue collects a comment each time it still finds this week's report missing. Close it once reports arrive normally again. A week already named in a closed issue is not raised again.`,
+    drill,
   });
 }
 

@@ -14,15 +14,17 @@ const check = (name, got, want) => {
 };
 const fakeFetch = (beat, status = 200) => async () => ({ ok: status < 300, status, text: async () => JSON.stringify(beat) });
 const deadFetch = async () => { throw new Error('connection refused'); };
+// An issue given WITH labels is listed only under those labels (like GitHub); without labels, under any.
 function fakeGithub(issues = []) {
   const made = [];
+  const labels = [];
   const github = { rest: { issues: {
     createLabel: async () => { throw new Error('exists'); },
-    listForRepo: async () => ({ data: issues }),
-    create: async (a) => { made.push(`create: ${a.title}`); return {}; },
+    listForRepo: async (a) => ({ data: issues.filter((i) => !i.labels || i.labels.includes(a.labels)) }),
+    create: async (a) => { made.push(`create: ${a.title}`); labels.push(...a.labels); return {}; },
     createComment: async (a) => { made.push(`comment #${a.issue_number}`); return {}; },
   } } };
-  return { github, made };
+  return { github, made, labels };
 }
 const quietCore = () => ({ failed: null, info() {}, notice() {}, setFailed(m) { this.failed = m; } });
 const context = { repo: { owner: 'Jiri76', repo: 'primelevel-masterboard' } };
@@ -89,6 +91,22 @@ await insider('Mon 7 Dec 12:00, before this week\'s check point', '2026-12-07T12
 await insider('Mon 7 Dec 13:30, this week missing', '2026-12-07T13:30:00Z', '2026-11-30T06:18:35Z', { action: 'create', made: ['create: Insider Edge report missing — week of 2026-12-07'] });
 await insider('summer Mon 5 Jul 2027, saved 05:20 UTC (06:20 BST)', '2027-07-05T13:05:00Z', '2027-07-05T05:20:00Z', { action: 'ok', made: [] });
 await insider('doorbell gives no answer: rings', '2026-12-01T03:37:54Z', null, { action: 'create', made: ['create: Insider Edge report missing — week of 2026-11-30'] }, { fetch: deadFetch });
+
+// --- ALARM DRILL: every report present, yet the alarm must open, under its OWN label only ---
+async function drill(name, kind, now, beat, want, { issues = [] } = {}) {
+  const { github, made, labels } = fakeGithub(issues);
+  const core = quietCore();
+  const fn = kind === 'inbox' ? w.checkInbox : w.checkInsider;
+  const action = await fn({ github, context, core, fetch: fakeFetch(beat), now: new Date(now), drill: true });
+  check(`DRILL ${name}`, { action, made, labels }, want);
+}
+const realOpen5 = { number: 5, state: 'open', title: 'Daily inbox report problem — 2026-12-01', body: 'x', labels: ['inbox-report-missing'] };
+await drill('inbox, all present, real issue #5 still OPEN: opens its own drill issue', 'inbox', '2026-12-05T14:00:00Z', inboxBeat(all), { action: 'create', made: ['create: ALARM DRILL (test only): Daily inbox report missing — 2026-12-05'], labels: ['inbox-report-alarm-drill'] }, { issues: [realOpen5] });
+await drill('inbox, before 11:30 the drill removes YESTERDAY (the newest due day)', 'inbox', '2026-12-05T10:00:00Z', inboxBeat(all), { action: 'create', made: ['create: ALARM DRILL (test only): Daily inbox report missing — 2026-12-04'], labels: ['inbox-report-alarm-drill'] });
+await drill('inbox, an older CLOSED drill named the same day: a drill still opens', 'inbox', '2026-12-05T14:00:00Z', inboxBeat(all), { action: 'create', made: ['create: ALARM DRILL (test only): Daily inbox report missing — 2026-12-05'], labels: ['inbox-report-alarm-drill'] }, { issues: [{ number: 7, state: 'closed', title: 'ALARM DRILL (test only): Daily inbox report missing — 2026-12-05', body: '[missing 2026-12-05]', labels: ['inbox-report-alarm-drill'] }] });
+await drill('insider, this week present: opens its own drill issue', 'insider', '2026-12-05T14:00:00Z', { last_report_at: '2026-11-30T06:18:35Z' }, { action: 'create', made: ['create: ALARM DRILL (test only): Insider Edge report missing — week of 2026-11-30'], labels: ['insider-edge-alarm-drill'] }, { issues: [realOpen5] });
+// --- and a drill leaves the REAL alarm's dedup alone: after a closed drill, a real gap still raises ---
+await inbox('real gap after a closed DRILL issue for the same day: still raises', '2026-12-05T11:31:00Z', inboxBeat(all.filter((d) => d !== '2026-12-05')), { action: 'create', made: ['create: Daily inbox report missing — 2026-12-05'] }, { issues: [{ number: 7, state: 'closed', title: 'ALARM DRILL (test only): Daily inbox report missing — 2026-12-05', body: '[missing 2026-12-05]', labels: ['inbox-report-alarm-drill'] }] });
 
 console.log(`\n${fails === 0 ? 'ALL PASS' : `FAILURES: ${fails}`}`);
 process.exit(fails === 0 ? 0 : 1);
